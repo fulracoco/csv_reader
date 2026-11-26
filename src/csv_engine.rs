@@ -5,6 +5,7 @@ use encoding_rs::{Encoding, GB18030, UTF_8};
 use memchr::{memchr2_iter, memchr_iter, memmem};
 use memmap2::Mmap;
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -24,7 +25,7 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ─── Public data types ───────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OpenResult {
     pub file_path: String,
     pub file_name: String,
@@ -35,27 +36,27 @@ pub struct OpenResult {
     pub encoding: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RowData {
     pub cells: Vec<String>,
     #[allow(dead_code)]
     pub lengths: Vec<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub row_index: u32,
     pub matches: Vec<CellMatch>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CellMatch {
     pub col_index: u32,
     pub col_name: String,
     pub cell_text: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchProgress {
     pub done: u32,
     pub total: u32,

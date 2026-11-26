@@ -90,6 +90,43 @@ cargo run
 | Edit `version` in `Cargo.toml` | Update the single application version source |
 | `cargo test` | Compile and run Rust tests |
 
+## Web API and Docker
+
+The repository also provides a standalone `csv-server` binary. It reuses the desktop application's CSV parsing, encoding detection, memory mapping, search, edit, and export engine without linking the native window stack.
+
+Run it locally:
+
+```bash
+cargo run --no-default-features --features server --bin csv-server
+```
+
+Open `http://localhost:8080` to use the built-in web interface. The server listens on `0.0.0.0:8080`, stores uploads in `./data`, and accepts files up to 10 GiB by default. Override these settings with `CSV_SERVER_BIND`, `CSV_DATA_DIR`, and `CSV_MAX_UPLOAD_BYTES`.
+
+Build and run the container:
+
+```bash
+docker build -t csv-reader-server .
+docker run --rm -p 8080:8080 -v csv-reader-data:/data csv-reader-server
+```
+
+Or use Docker Compose:
+
+```bash
+docker compose up -d --build
+docker compose logs -f web
+```
+
+Override the published port and upload limit with `CSV_READER_PORT` and `CSV_MAX_UPLOAD_BYTES` when needed.
+
+Upload a file and use the returned `id` for subsequent API requests:
+
+```bash
+curl -F "file=@example.csv" http://localhost:8080/api/files
+curl "http://localhost:8080/api/files/FILE_ID/rows?start=0&count=100&col_start=0&col_count=20"
+```
+
+The API also exposes cell read/update, search, export creation, and streamed export download endpoints. This is a single-instance foundation; add authentication, tenant isolation, quotas, cancellation, and expired-file cleanup before exposing it publicly.
+
 ## Architecture
 
 | Path | Responsibility |

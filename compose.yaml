@@ -1,0 +1,27 @@
+name: csv-reader
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: csv-reader-server:local
+    ports:
+      - "${CSV_READER_PORT:-8080}:8080"
+    environment:
+      CSV_SERVER_BIND: 0.0.0.0:8080
+      CSV_DATA_DIR: /data
+      CSV_MAX_UPLOAD_BYTES: "${CSV_MAX_UPLOAD_BYTES:-10737418240}"
+    volumes:
+      - csv-reader-data:/data
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+volumes:
+  csv-reader-data:

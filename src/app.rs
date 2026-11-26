@@ -24,10 +24,12 @@ const PANEL_BG: Color32 = Color32::from_rgb(20, 25, 27);
 const SURFACE_BG: Color32 = Color32::from_rgb(25, 31, 33);
 const RAISED_BG: Color32 = Color32::from_rgb(31, 38, 40);
 const TABLE_BG: Color32 = Color32::from_rgb(15, 20, 21);
+const TABLE_ALT_BG: Color32 = Color32::from_rgb(20, 26, 27);
 const GRID_LINE: Color32 = Color32::from_rgb(38, 47, 49);
+const HEADER_DIVIDER: Color32 = Color32::from_rgb(65, 79, 79);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 238, 235);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(164, 177, 172);
-const TEXT_MUTED: Color32 = Color32::from_rgb(112, 126, 121);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 162, 156);
 const ACCENT: Color32 = Color32::from_rgb(70, 196, 137);
 const WARNING: Color32 = Color32::from_rgb(232, 175, 93);
 const DANGER: Color32 = Color32::from_rgb(235, 116, 116);
@@ -900,6 +902,11 @@ impl CsvApp {
             Stroke::new(1.0, GRID_LINE),
             egui::StrokeKind::Inside,
         );
+        painter.hline(
+            header_rect.x_range(),
+            header_rect.bottom() - 0.5,
+            Stroke::new(1.0, HEADER_DIVIDER),
+        );
         painter.text(
             header_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -935,7 +942,7 @@ impl CsvApp {
                 if selected {
                     self.accent_dark()
                 } else if response.hovered() {
-                    SURFACE_BG
+                    mix_color(RAISED_BG, self.accent_color, 0.12)
                 } else {
                     RAISED_BG
                 },
@@ -955,6 +962,12 @@ impl CsvApp {
                     0.0,
                     self.accent_color,
                 );
+            } else {
+                painter.hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0, HEADER_DIVIDER),
+                );
             }
             if resize_response.hovered() || resize_response.dragged() {
                 painter.line_segment(
@@ -969,7 +982,7 @@ impl CsvApp {
                     .get(col as usize)
                     .map(String::as_str)
                     .unwrap_or(""),
-                FontId::proportional(12.0),
+                FontId::proportional(13.0),
                 TEXT_PRIMARY,
             );
             if resize_response.double_clicked() {
@@ -1059,7 +1072,11 @@ impl CsvApp {
             egui::Align2::RIGHT_CENTER,
             (row + 1).to_string(),
             FontId::monospace(11.0),
-            TEXT_MUTED,
+            if selected || row_response.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
         );
         if row_response.clicked() {
             let modifiers = ui.input(|i| i.modifiers);
@@ -1090,7 +1107,7 @@ impl CsvApp {
             } else if row.is_multiple_of(2) {
                 TABLE_BG
             } else {
-                Color32::from_rgb(18, 24, 25)
+                TABLE_ALT_BG
             };
             painter.rect_filled(cell_rect, 0.0, bg);
             painter.rect_stroke(
@@ -1926,10 +1943,10 @@ impl eframe::App for CsvApp {
                         egui::Frame::new()
                             .fill(PANEL_BG)
                             .stroke(Stroke::new(1.0, GRID_LINE))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(42, 32))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(24, 24))
                             .show(ui, |ui| {
-                                ui.set_width(410.0);
+                                ui.set_width(ui.available_width().min(340.0));
                                 ui.vertical_centered(|ui| {
                                     egui::Frame::new()
                                         .fill(mix_color(APP_BG, accent_color, 0.24))
@@ -1945,38 +1962,21 @@ impl eframe::App for CsvApp {
                                             );
                                         });
                                     ui.add_space(14.0);
-                                    ui.heading(
-                                        RichText::new(language.text(
-                                            "Explore large CSV files",
-                                            "轻松浏览大型 CSV 文件",
-                                        ))
-                                        .size(23.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(language.text(
-                                            "Open, search, edit, and export tabular data without loading the whole file into memory.",
-                                            "无需将整个文件载入内存，即可打开、搜索、编辑和导出表格数据。",
-                                        ))
-                                        .color(TEXT_MUTED),
-                                    );
-                                    ui.add_space(18.0);
+                                    ui.heading(language.text("Open a data file", "打开数据文件"));
+                                    ui.add_space(12.0);
                                     if primary_button(
                                         ui,
                                         language.text("＋  Open CSV file", "＋  打开 CSV 文件"),
                                         accent_color,
                                     )
+                                    .on_hover_text("Ctrl+O")
                                     .clicked()
                                     {
                                         self.choose_open(&ctx);
                                     }
                                     ui.add_space(8.0);
                                     ui.label(
-                                        RichText::new(language.text(
-                                            "CSV · TSV · TXT    Ctrl+O",
-                                            "CSV · TSV · TXT    Ctrl+O",
-                                        ))
-                                        .small()
-                                        .color(TEXT_MUTED),
+                                        RichText::new("CSV · TSV · TXT").small().color(TEXT_MUTED),
                                     );
                                     if let Some(busy) = &self.busy {
                                         ui.add_space(10.0);
@@ -2215,9 +2215,19 @@ fn mix_color(base: Color32, overlay: Color32, amount: f32) -> Color32 {
 }
 
 fn contrasting_text(color: Color32) -> Color32 {
-    let luminance = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
-    if luminance >= 150.0 {
-        Color32::from_rgb(8, 18, 15)
+    fn linear(channel: u8) -> f32 {
+        let srgb = f32::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    let luminance =
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b());
+    if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) {
+        Color32::BLACK
     } else {
         Color32::WHITE
     }
@@ -2322,6 +2332,16 @@ mod tests {
         assert_eq!(color_to_hex(color), "#0C80FE");
         assert_eq!(parse_color(&color_to_hex(color)), Some(color));
         assert_eq!(parse_color("#XYZ123"), None);
+    }
+
+    #[test]
+    fn button_text_chooses_higher_contrast_for_custom_accents() {
+        assert_eq!(contrasting_text(ACCENT), Color32::BLACK);
+        assert_eq!(contrasting_text(Color32::from_gray(118)), Color32::BLACK);
+        assert_eq!(
+            contrasting_text(Color32::from_rgb(0, 0, 180)),
+            Color32::WHITE
+        );
     }
 
     #[test]

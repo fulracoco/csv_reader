@@ -1,0 +1,14 @@
+.git
+.github
+.claude
+.codex
+target
+dist
+gen
+node_modules
+test
+*.csv
+screenshot*.png
+icons
+scripts
+README*.md

@@ -90,6 +90,71 @@ cargo run
 | 修改 `Cargo.toml` 中的 `version` | 更新唯一应用版本源 |
 | `cargo test` | 编译并运行 Rust 测试 |
 
+## Web API 与 Docker
+
+仓库同时提供独立的 `csv-server` 服务端。服务端复用桌面应用的 CSV 解析、编码检测、内存映射、搜索、编辑和导出引擎，但不包含原生窗口依赖。
+
+本地启动：
+
+```bash
+cargo run --no-default-features --features server --bin csv-server
+```
+
+打开 `http://localhost:8080` 即可使用内置网页界面。默认监听 `0.0.0.0:8080`，上传文件保存在 `./data`，单文件上限为 10 GiB。可以通过环境变量覆盖：
+
+```bash
+CSV_SERVER_BIND=127.0.0.1:9000 CSV_DATA_DIR=/var/lib/csv-reader cargo run \
+  --no-default-features --features server --bin csv-server
+```
+
+`CSV_MAX_UPLOAD_BYTES` 用于设置上传文件的最大字节数。网页界面支持拖拽上传、虚拟滚动、按列搜索、查看和编辑单元格，以及按行列范围导出。
+
+构建和运行 Docker 镜像：
+
+```bash
+docker build -t csv-reader-server .
+docker run --rm -p 8080:8080 -v csv-reader-data:/data csv-reader-server
+```
+
+也可以使用 Compose：
+
+```bash
+docker compose up -d --build
+docker compose logs -f web
+```
+
+默认访问地址为 `http://localhost:8080`。可以在启动时覆盖端口和上传上限：
+
+```bash
+CSV_READER_PORT=9000 CSV_MAX_UPLOAD_BYTES=2147483648 docker compose up -d --build
+```
+
+上传 CSV：
+
+```bash
+curl -F "file=@example.csv" http://localhost:8080/api/files
+```
+
+上传响应中的 `id` 用于后续请求：
+
+```bash
+curl "http://localhost:8080/api/files/FILE_ID/rows?start=0&count=100&col_start=0&col_count=20"
+
+curl -X POST http://localhost:8080/api/files/FILE_ID/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"keyword","column":null,"case_sensitive":false,"max_results":500}'
+
+curl -X POST http://localhost:8080/api/files/FILE_ID/cell/0/1 \
+  -H "Content-Type: application/json" \
+  -d '{"value":"updated value"}'
+
+curl -X POST http://localhost:8080/api/files/FILE_ID/export \
+  -H "Content-Type: application/json" \
+  -d '{"columns":[0,1],"start_row":0,"end_row":99}'
+```
+
+导出接口返回 `download_url`，通过该地址以流式响应下载 CSV。当前服务端属于单实例基础版本；公网部署前还应增加身份认证、用户隔离、文件配额、任务取消和过期文件清理。
+
 ## 项目架构
 
 | 路径 | 职责 |

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>CSV Reader Web</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="CSV Reader 首页">
+        <span class="brand-mark">C</span>
+        <span>
+          <strong>CSV Reader</strong>
+          <small>大文件在线查看器</small>
+        </span>
+      </a>
+      <div class="topbar-actions">
+        <input id="fileInput" type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values" hidden>
+        <button id="openButton" class="button primary" type="button">打开文件</button>
+        <button id="exportButton" class="button" type="button" disabled>导出</button>
+      </div>
+    </header>
+
+    <main class="main-area">
+      <section id="emptyState" class="empty-state">
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="选择或拖入 CSV 文件">
+          <div class="upload-icon" aria-hidden="true">↑</div>
+          <h1>打开数据文件</h1>
+          <p>CSV、TSV、TXT</p>
+          <button id="emptyOpenButton" class="button primary large" type="button">选择 CSV 文件</button>
+          <span>也可以将文件拖到这里</span>
+        </div>
+      </section>
+
+      <section id="dataView" class="data-view" hidden>
+        <div class="file-toolbar">
+          <div class="file-summary">
+            <strong id="fileName">—</strong>
+            <span id="fileStats" class="muted">—</span>
+          </div>
+          <form id="searchForm" class="search-form">
+            <input id="searchInput" type="search" aria-label="搜索内容" placeholder="搜索内容…" autocomplete="off">
+            <select id="searchColumn" aria-label="搜索列">
+              <option value="">全部列</option>
+            </select>
+            <label class="check-label"><input id="caseSensitive" type="checkbox"> 区分大小写</label>
+            <button id="searchButton" class="button primary" type="submit">搜索</button>
+          </form>
+        </div>
+
+        <div class="workbench">
+          <div class="table-panel">
+            <div id="tableViewport" class="table-viewport" tabindex="0" aria-label="CSV 数据表格">
+              <div id="tableCanvas" class="table-canvas">
+                <div id="tableHeader" class="table-header"></div>
+                <div id="rowsLayer" class="rows-layer"></div>
+              </div>
+            </div>
+            <div class="statusbar">
+              <span id="viewStatus">等待文件</span>
+              <span id="encodingStatus"></span>
+            </div>
+          </div>
+
+          <aside class="side-panel">
+            <section class="side-section">
+              <div class="section-heading">
+                <h2>单元格详情</h2>
+                <button id="editButton" class="text-button" type="button" disabled>编辑</button>
+              </div>
+              <div id="cellAddress" class="cell-address">选择一个单元格</div>
+              <textarea id="cellValue" aria-label="单元格内容" readonly placeholder="完整内容会显示在这里"></textarea>
+              <div id="editActions" class="edit-actions" hidden>
+                <button id="cancelEditButton" class="button" type="button">取消</button>
+                <button id="saveEditButton" class="button primary" type="button">保存</button>
+              </div>
+            </section>
+
+            <section class="side-section search-results-section">
+              <div class="section-heading">
+                <h2>搜索结果</h2>
+                <span id="searchCount" class="muted"></span>
+              </div>
+              <div id="searchResults" class="search-results">
+                <p class="placeholder">输入关键词后开始搜索</p>
+              </div>
+            </section>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="exportDialog" class="modal">
+    <form id="exportForm" method="dialog">
+      <div class="modal-heading">
+        <div>
+          <span class="eyebrow">EXPORT CSV</span>
+          <h2>导出数据</h2>
+        </div>
+        <button id="closeExportButton" class="icon-button" type="button" aria-label="关闭">×</button>
+      </div>
+      <label>起始行<input id="exportStart" type="number" min="1" value="1" required></label>
+      <label>结束行<input id="exportEnd" type="number" min="1" value="1" required></label>
+      <label>列序号<input id="exportColumns" type="text" placeholder="留空表示全部，例如 1,2,5"></label>
+      <p class="hint">行和列序号从 1 开始。导出文件统一使用 UTF-8 编码。</p>
+      <div class="modal-actions">
+        <button id="cancelExportButton" class="button" type="button">取消</button>
+        <button id="confirmExportButton" class="button primary" type="submit">生成下载</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="busyOverlay" class="busy-overlay" hidden>
+    <div class="spinner"></div>
+    <span id="busyText">处理中…</span>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
