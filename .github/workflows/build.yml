@@ -5,13 +5,8 @@ permissions:
 
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 concurrency:
@@ -132,7 +127,16 @@ jobs:
 
       - name: Build platform package
         timeout-minutes: 10
-        run: cargo packager --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if ! cargo packager --release --target "${{ matrix.target }}"; then
+            if [[ "${RUNNER_OS}" == "Linux" ]] && compgen -G "${HOME}/.cache/.cargo-packager/AppImage/AppRun-*" > /dev/null; then
+              chmod 0755 "${HOME}"/.cache/.cargo-packager/AppImage/AppRun-*
+              cargo packager --release --target "${{ matrix.target }}"
+            else
+              exit 1
+            fi
+          fi
 
       - name: Stage artifacts
         shell: bash
