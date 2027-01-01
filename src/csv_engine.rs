@@ -1084,7 +1084,7 @@ fn detect_utf16_without_bom(data: &[u8]) -> Option<&'static str> {
     let pairs = sample_len / 2;
     let mut even_zeroes = 0usize;
     let mut odd_zeroes = 0usize;
-    for pair in data[..sample_len].chunks_exact(2) {
+    for pair in data[..sample_len].as_chunks::<2>().0 {
         even_zeroes += usize::from(pair[0] == 0);
         odd_zeroes += usize::from(pair[1] == 0);
     }
@@ -1279,8 +1279,10 @@ fn read_row_text<'a>(
                 return Cow::Borrowed("");
             }
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_le_bytes(*chunk))
                 .collect();
             Cow::Owned(String::from_utf16_lossy(&units))
         }
@@ -1289,8 +1291,10 @@ fn read_row_text<'a>(
                 return Cow::Borrowed("");
             }
             let swapped: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_be_bytes(*chunk))
                 .collect();
             Cow::Owned(String::from_utf16_lossy(&swapped))
         }
@@ -1841,12 +1845,14 @@ mod tests {
             bytes.len()
         };
         let units: Vec<u16> = bytes[start..end]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| {
                 if encoding == "utf16le" {
-                    u16::from_le_bytes([chunk[0], chunk[1]])
+                    u16::from_le_bytes(*chunk)
                 } else {
-                    u16::from_be_bytes([chunk[0], chunk[1]])
+                    u16::from_be_bytes(*chunk)
                 }
             })
             .collect();
