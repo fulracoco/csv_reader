@@ -2,11 +2,12 @@ use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 #[cfg(test)]
 use encoding_rs::GBK;
 use encoding_rs::{Encoding, GB18030, UTF_8};
-use memchr::{memchr2_iter, memchr_iter, memmem};
+use memchr::{memchr, memchr2_iter, memchr3, memchr_iter, memmem};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::sync::Arc;
 const MAX_CELL_PREVIEW: usize = 500;
 const CACHE_MAX_ROWS: usize = 500;
 const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const ENCODING_SAMPLE_BYTES: usize = 256 * 1024;
 const ENCODING_UTF8: &str = "utf8";
 const ENCODING_UTF16_LE: &str = "utf16le";
 const ENCODING_UTF16_BE: &str = "utf16be";
@@ -137,7 +139,7 @@ pub struct CsvEngine {
     encoding: String,
     bom_offset: u64,
     cache: HashMap<u32, Vec<String>>,
-    cache_order: Vec<u32>,
+    cache_order: VecDeque<u32>,
     cache_bytes: usize,
 }
 
@@ -153,7 +155,7 @@ impl CsvEngine {
             encoding: String::from(ENCODING_UTF8),
             bom_offset: 0,
             cache: HashMap::with_capacity(CACHE_MAX_ROWS),
-            cache_order: Vec::with_capacity(CACHE_MAX_ROWS),
+            cache_order: VecDeque::with_capacity(CACHE_MAX_ROWS),
             cache_bytes: 0,
         }
     }
@@ -255,7 +257,7 @@ impl CsvEngine {
                         self.file_size,
                         &self.encoding,
                     );
-                    let parsed = parse_csv_line(&text, delimiter);
+                    let parsed = parse_csv_line_with_hint(&text, delimiter, self.headers.len());
                     let row_data = row_data_for_columns(&parsed, col_start, col_count);
                     cache_updates.push((row_idx, Some(parsed)));
                     results.push(row_data);
@@ -308,7 +310,7 @@ impl CsvEngine {
                         self.file_size,
                         &self.encoding,
                     );
-                    let parsed = parse_csv_line(&text, delimiter);
+                    let parsed = parse_csv_line_with_hint(&text, delimiter, self.headers.len());
                     cache_updates.push((offset_idx, Some(parsed.clone())));
                     results[orig_idx] = Some(parsed);
                 }
@@ -326,14 +328,22 @@ impl CsvEngine {
     }
 
     pub fn get_cell_content(&mut self, row_index: u32, col_index: u32) -> Result<String, String> {
-        let delimiter = self.delimiter as char;
-        let mmap = self.mmap.as_deref().ok_or("No file open".to_string())?;
-
         let data_row = row_index + 1;
         if data_row as usize >= self.offsets.len() {
+            if self.mmap.is_none() {
+                return Err("No file open".to_string());
+            }
             return Ok(String::new());
         }
 
+        if let Some(cached) = self.cache.get(&data_row) {
+            let value = cached.get(col_index as usize).cloned().unwrap_or_default();
+            self.touch_cache(data_row);
+            return Ok(value);
+        }
+
+        let delimiter = self.delimiter as char;
+        let mmap = self.mmap.as_deref().ok_or("No file open".to_string())?;
         let text = read_row_text(
             mmap,
             &self.offsets,
@@ -341,7 +351,7 @@ impl CsvEngine {
             self.file_size,
             &self.encoding,
         );
-        let parsed = parse_csv_line(&text, delimiter);
+        let parsed = parse_csv_line_with_hint(&text, delimiter, self.headers.len());
         Ok(parsed.get(col_index as usize).cloned().unwrap_or_default())
     }
 
@@ -449,25 +459,30 @@ impl CsvEngine {
         let delimiter = self.delimiter as char;
         let mmap = self.mmap.as_deref().ok_or("No file open".to_string())?;
 
-        let mut file = BufWriter::new(
+        let mut file = BufWriter::with_capacity(
+            64 * 1024,
             File::create(output_path).map_err(|e| format!("Cannot create file: {}", e))?,
         );
 
         file.write_all(&[0xEF, 0xBB, 0xBF])
             .map_err(|e| format!("Write error: {}", e))?;
 
-        let header_line: Vec<String> = col_indices
-            .iter()
-            .map(|&i| {
-                let h = self.headers.get(i as usize).cloned().unwrap_or_default();
-                csv_quote_value(&h, ',')
-            })
-            .collect();
-        file.write_all(header_line.join(",").as_bytes())
-            .map_err(|e| format!("Write error: {}", e))?;
+        for (pos, &col) in col_indices.iter().enumerate() {
+            if pos > 0 {
+                file.write_all(b",")
+                    .map_err(|e| format!("Write error: {}", e))?;
+            }
+            let h = self
+                .headers
+                .get(col as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            write_csv_field(&mut file, h, ',').map_err(|e| format!("Write error: {}", e))?;
+        }
         file.write_all(b"\n")
             .map_err(|e| format!("Write error: {}", e))?;
 
+        let col_hint = self.headers.len();
         for r in start_row..=end_row {
             let data_row = (r + 1) as usize;
             if data_row >= self.offsets.len() {
@@ -480,16 +495,15 @@ impl CsvEngine {
                 self.file_size,
                 &self.encoding,
             );
-            let parsed = parse_csv_line(&text, delimiter);
-            let line: Vec<String> = col_indices
-                .iter()
-                .map(|&i| {
-                    let val = parsed.get(i as usize).cloned().unwrap_or_default();
-                    csv_quote_value(&val, ',')
-                })
-                .collect();
-            file.write_all(line.join(",").as_bytes())
-                .map_err(|e| format!("Write error: {}", e))?;
+            let parsed = parse_csv_line_with_hint(&text, delimiter, col_hint);
+            for (pos, &col) in col_indices.iter().enumerate() {
+                if pos > 0 {
+                    file.write_all(b",")
+                        .map_err(|e| format!("Write error: {}", e))?;
+                }
+                let val = parsed.get(col as usize).map(String::as_str).unwrap_or("");
+                write_csv_field(&mut file, val, ',').map_err(|e| format!("Write error: {}", e))?;
+            }
             file.write_all(b"\n")
                 .map_err(|e| format!("Write error: {}", e))?;
         }
@@ -566,12 +580,15 @@ impl CsvEngine {
         let query_is_ascii = query.is_ascii();
         let query_bytes = query.as_bytes();
         let query_lower = (!case_sensitive).then(|| query.to_lowercase());
+        let ascii_finder =
+            (is_utf8 && query_is_ascii && case_sensitive).then(|| memmem::Finder::new(query_bytes));
+        let col_hint = headers.len();
 
         let scanned = AtomicU32::new(0);
         let collected = AtomicU32::new(0);
         let cancelled = AtomicBool::new(false);
 
-        let results: Vec<SearchResult> = (1..offsets.len())
+        let mut results: Vec<SearchResult> = (1..offsets.len())
             .into_par_iter()
             .filter_map(|i| {
                 if cancelled.load(Ordering::Relaxed) {
@@ -589,20 +606,22 @@ impl CsvEngine {
                 }
                 let row_bytes = &mmap[start..end.min(mmap.len())];
 
-                // SIMD-accelerated byte search via memchr
-                let row_contains = if is_utf8 && query_is_ascii && case_sensitive {
-                    memmem::find(row_bytes, query_bytes).is_some()
+                // Fast pre-filter; retain decoded text when we already decoded it
+                let mut decoded_row: Option<Cow<'_, str>> = None;
+                let row_contains = if let Some(ref finder) = ascii_finder {
+                    finder.find(row_bytes).is_some()
                 } else if is_utf8 && query_is_ascii {
-                    contains_ascii_case_insensitive(row_bytes, query_bytes)
-                } else if is_utf8 {
-                    let row_text = String::from_utf8_lossy(row_bytes);
-                    contains_text(&row_text, query, query_lower.as_deref())
+                    find_ascii_case_insensitive(row_bytes, query_bytes).is_some()
                 } else {
                     let row_text = read_row_text(&mmap, &offsets, i, file_size, &encoding);
                     if row_text.is_empty() {
                         return None;
                     }
-                    contains_text(&row_text, query, query_lower.as_deref())
+                    let found = contains_text(&row_text, query, query_lower.as_deref());
+                    if found {
+                        decoded_row = Some(row_text);
+                    }
+                    found
                 };
 
                 let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
@@ -614,14 +633,14 @@ impl CsvEngine {
                     return None;
                 }
 
-                let row_text = read_row_text(&mmap, &offsets, i, file_size, &encoding);
-                let cells = parse_csv_line(&row_text, delimiter as char);
+                let row_text = decoded_row
+                    .unwrap_or_else(|| read_row_text(&mmap, &offsets, i, file_size, &encoding));
+                let cells = parse_csv_line_with_hint(&row_text, delimiter as char, col_hint);
 
                 let matches: Vec<CellMatch> = if let Some(ci) = col_filter {
                     let ci = ci as usize;
                     if let Some(cell_text) = cells.get(ci) {
-                        let found = contains_text(cell_text, query, query_lower.as_deref());
-                        if found {
+                        if contains_text(cell_text, query, query_lower.as_deref()) {
                             vec![CellMatch {
                                 col_index: ci as u32,
                                 col_name: headers.get(ci).cloned().unwrap_or_default(),
@@ -642,8 +661,7 @@ impl CsvEngine {
                         .iter()
                         .enumerate()
                         .filter_map(|(ci, cell_text)| {
-                            let found = contains_text(cell_text, query, query_lower.as_deref());
-                            if found {
+                            if contains_text(cell_text, query, query_lower.as_deref()) {
                                 Some(CellMatch {
                                     col_index: ci as u32,
                                     col_name: headers.get(ci).cloned().unwrap_or_default(),
@@ -677,6 +695,7 @@ impl CsvEngine {
             })
             .collect();
 
+        results.truncate(max_results as usize);
         on_progress(total, total);
         Ok(results)
     }
@@ -686,14 +705,26 @@ impl CsvEngine {
 
 impl CsvEngine {
     fn touch_cache(&mut self, key: u32) {
+        if self.cache_order.back() == Some(&key) {
+            return;
+        }
         if let Some(pos) = self.cache_order.iter().position(|&k| k == key) {
             self.cache_order.remove(pos);
         }
-        self.cache_order.push(key);
+        self.cache_order.push_back(key);
     }
 
     fn add_to_cache(&mut self, key: u32, data: Vec<String>) {
         let data_size = cache_entry_size(&data);
+        if data_size > CACHE_MAX_BYTES {
+            if let Some(previous) = self.cache.remove(&key) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(cache_entry_size(&previous));
+                if let Some(pos) = self.cache_order.iter().position(|&k| k == key) {
+                    self.cache_order.remove(pos);
+                }
+            }
+            return;
+        }
         if let Some(previous) = self.cache.insert(key, data) {
             self.cache_bytes = self.cache_bytes.saturating_sub(cache_entry_size(&previous));
         }
@@ -701,10 +732,9 @@ impl CsvEngine {
         if let Some(pos) = self.cache_order.iter().position(|&k| k == key) {
             self.cache_order.remove(pos);
         }
-        self.cache_order.push(key);
+        self.cache_order.push_back(key);
         while self.cache_order.len() > CACHE_MAX_ROWS || self.cache_bytes > CACHE_MAX_BYTES {
-            if let Some(oldest) = self.cache_order.first().copied() {
-                self.cache_order.remove(0);
+            if let Some(oldest) = self.cache_order.pop_front() {
                 if let Some(removed) = self.cache.remove(&oldest) {
                     self.cache_bytes = self.cache_bytes.saturating_sub(cache_entry_size(&removed));
                 }
@@ -908,7 +938,10 @@ fn truncate_cell(text: &str, max_len: usize) -> String {
     }
 }
 
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
     let first_lower = needle[0].to_ascii_lowercase();
     let first_upper = needle[0].to_ascii_uppercase();
     let is_match = |start: usize| {
@@ -918,22 +951,33 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     };
 
     if first_lower == first_upper {
-        memchr_iter(first_lower, haystack).any(is_match)
+        memchr_iter(first_lower, haystack).find(|&start| is_match(start))
     } else {
-        memchr2_iter(first_lower, first_upper, haystack).any(is_match)
+        memchr2_iter(first_lower, first_upper, haystack).find(|&start| is_match(start))
     }
 }
 
 fn contains_text(text: &str, query: &str, query_lower: Option<&str>) -> bool {
     match query_lower {
-        Some(lower) => text.to_lowercase().contains(lower),
+        Some(lower) => {
+            if query.is_ascii() {
+                find_ascii_case_insensitive(text.as_bytes(), query.as_bytes()).is_some()
+            } else {
+                text.to_lowercase().contains(lower)
+            }
+        }
         None => text.contains(query),
     }
 }
 
 fn find_case_insensitive(text: &str, query_lower: &str) -> Option<(usize, usize)> {
+    if query_lower.is_ascii() {
+        return find_ascii_case_insensitive(text.as_bytes(), query_lower.as_bytes())
+            .map(|start| (start, start + query_lower.len()));
+    }
+    let mut candidate = String::with_capacity(query_lower.len());
     for (start, _) in text.char_indices() {
-        let mut candidate = String::new();
+        candidate.clear();
         for (relative_end, ch) in text[start..].char_indices() {
             candidate.extend(ch.to_lowercase());
             let end = start + relative_end + ch.len_utf8();
@@ -988,24 +1032,40 @@ fn extract_match_context(cell_text: &str, query: &str, query_lower: Option<&str>
     preview
 }
 
+fn is_valid_utf8_sample(sample: &[u8], is_truncated: bool) -> bool {
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(error) => is_truncated && error.error_len().is_none(),
+    }
+}
+
 fn detect_encoding(data: &[u8]) -> (String, u64) {
     if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-        (String::from(ENCODING_UTF8), 3)
-    } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-        (String::from(ENCODING_UTF16_LE), 2)
-    } else if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
-        (String::from(ENCODING_UTF16_BE), 2)
-    } else if let Some(encoding) = detect_utf16_without_bom(data) {
-        (String::from(encoding), 0)
-    } else if std::str::from_utf8(data).is_ok() {
+        return (String::from(ENCODING_UTF8), 3);
+    }
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+        return (String::from(ENCODING_UTF16_LE), 2);
+    }
+    if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+        return (String::from(ENCODING_UTF16_BE), 2);
+    }
+    if let Some(encoding) = detect_utf16_without_bom(data) {
+        return (String::from(encoding), 0);
+    }
+
+    let sample_len = data.len().min(ENCODING_SAMPLE_BYTES);
+    let sample = &data[..sample_len];
+    let is_truncated = sample_len < data.len();
+
+    if is_valid_utf8_sample(sample, is_truncated) {
         (String::from(ENCODING_UTF8), 0)
-    } else if contains_gb18030_four_byte_sequence(data) {
+    } else if contains_gb18030_four_byte_sequence(sample) {
         (String::from(ENCODING_GB18030), 0)
     } else {
         // ISO-2022-JP can contain CSV syntax bytes while in a shifted state,
         // which is incompatible with this engine's byte-level random-access index.
         let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-        detector.feed(data, true);
+        detector.feed(sample, true);
         let detected = detector.guess(None, Utf8Detection::Deny).name();
         let encoding = if detected.eq_ignore_ascii_case("GBK") {
             ENCODING_GBK
@@ -1068,7 +1128,8 @@ fn codec_for_encoding(encoding: &str) -> &'static Encoding {
 
 fn build_index(data: &[u8], bom_offset: u64, encoding: &str) -> RowOffsets {
     let file_size = data.len();
-    let mut offsets = RowOffsets::with_capacity(file_size, 65536);
+    let initial_capacity = (file_size / 64).clamp(1024, 1_048_576);
+    let mut offsets = RowOffsets::with_capacity(file_size, initial_capacity);
     offsets.push(bom_offset);
 
     let bom = bom_offset as usize;
@@ -1077,8 +1138,8 @@ fn build_index(data: &[u8], bom_offset: u64, encoding: &str) -> RowOffsets {
     }
 
     match encoding {
-        ENCODING_UTF16_LE => build_index_utf16le(data, bom, &mut offsets, file_size),
-        ENCODING_UTF16_BE => build_index_utf16be(data, bom, &mut offsets, file_size),
+        ENCODING_UTF16_LE => build_index_utf16::<true>(data, bom, &mut offsets, file_size),
+        ENCODING_UTF16_BE => build_index_utf16::<false>(data, bom, &mut offsets, file_size),
         _ => build_index_utf8(data, bom, &mut offsets, file_size),
     }
 
@@ -1098,39 +1159,63 @@ fn build_index_utf8(data: &[u8], start: usize, offsets: &mut RowOffsets, file_si
     let mut pos = start;
 
     while pos < file_size {
-        let ch = data[pos];
-
-        if ch == b'"' {
-            if in_quotes && pos + 1 < file_size && data[pos + 1] == b'"' {
-                pos += 1;
+        if in_quotes {
+            let Some(rel) = memchr(b'"', &data[pos..file_size]) else {
+                break;
+            };
+            pos += rel;
+            if pos + 1 < file_size && data[pos + 1] == b'"' {
+                pos += 2;
             } else {
-                in_quotes = !in_quotes;
-            }
-        } else if ch == b'\n' && !in_quotes {
-            let offset = (pos + 1) as u64;
-            if offset < file_size as u64 {
-                offsets.push(offset);
-            }
-        } else if ch == b'\r' && !in_quotes {
-            if pos + 1 < file_size && data[pos + 1] == b'\n' {
+                in_quotes = false;
                 pos += 1;
-                let offset = (pos + 1) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
+            }
+        } else {
+            let Some(rel) = memchr3(b'"', b'\n', b'\r', &data[pos..file_size]) else {
+                break;
+            };
+            pos += rel;
+            match data[pos] {
+                b'"' => {
+                    in_quotes = true;
+                    pos += 1;
                 }
-            } else {
-                let offset = (pos + 1) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
+                b'\n' => {
+                    pos += 1;
+                    if pos < file_size {
+                        offsets.push(pos as u64);
+                    }
                 }
+                b'\r' => {
+                    if pos + 1 < file_size && data[pos + 1] == b'\n' {
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                    if pos < file_size {
+                        offsets.push(pos as u64);
+                    }
+                }
+                _ => pos += 1,
             }
         }
-
-        pos += 1;
     }
 }
 
-fn build_index_utf16le(data: &[u8], start: usize, offsets: &mut RowOffsets, file_size: usize) {
+fn build_index_utf16<const LE: bool>(
+    data: &[u8],
+    start: usize,
+    offsets: &mut RowOffsets,
+    file_size: usize,
+) {
+    let decode_unit = |p: usize| -> u16 {
+        if LE {
+            u16::from_le_bytes([data[p], data[p + 1]])
+        } else {
+            u16::from_be_bytes([data[p], data[p + 1]])
+        }
+    };
+
     let mut pos = start;
     let mut in_quotes = false;
     if !pos.is_multiple_of(2) && pos + 1 < file_size {
@@ -1138,32 +1223,25 @@ fn build_index_utf16le(data: &[u8], start: usize, offsets: &mut RowOffsets, file
     }
 
     while pos + 1 < file_size {
-        let lo = data[pos];
-        let hi = data[pos + 1];
-
-        if lo == 0x22 && hi == 0x00 {
-            if in_quotes && pos + 3 < file_size && data[pos + 2] == 0x22 && data[pos + 3] == 0x00 {
+        let unit = decode_unit(pos);
+        if unit == 0x0022 {
+            if in_quotes && pos + 3 < file_size && decode_unit(pos + 2) == 0x0022 {
                 pos += 2;
             } else {
                 in_quotes = !in_quotes;
             }
-        } else if lo == 0x0A && hi == 0x00 && !in_quotes {
+        } else if unit == 0x000A && !in_quotes {
             let offset = (pos + 2) as u64;
             if offset < file_size as u64 {
                 offsets.push(offset);
             }
-        } else if lo == 0x0D && hi == 0x00 && !in_quotes {
-            if pos + 3 < file_size && data[pos + 2] == 0x0A && data[pos + 3] == 0x00 {
+        } else if unit == 0x000D && !in_quotes {
+            if pos + 3 < file_size && decode_unit(pos + 2) == 0x000A {
                 pos += 2;
-                let offset = (pos + 2) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
-                }
-            } else {
-                let offset = (pos + 2) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
-                }
+            }
+            let offset = (pos + 2) as u64;
+            if offset < file_size as u64 {
+                offsets.push(offset);
             }
         }
 
@@ -1171,56 +1249,15 @@ fn build_index_utf16le(data: &[u8], start: usize, offsets: &mut RowOffsets, file
     }
 }
 
-fn build_index_utf16be(data: &[u8], start: usize, offsets: &mut RowOffsets, file_size: usize) {
-    let mut pos = start;
-    let mut in_quotes = false;
-    if !pos.is_multiple_of(2) && pos + 1 < file_size {
-        pos += 1;
-    }
-
-    while pos + 1 < file_size {
-        let hi = data[pos];
-        let lo = data[pos + 1];
-
-        if hi == 0x00 && lo == 0x22 {
-            if in_quotes && pos + 3 < file_size && data[pos + 2] == 0x00 && data[pos + 3] == 0x22 {
-                pos += 2;
-            } else {
-                in_quotes = !in_quotes;
-            }
-        } else if hi == 0x00 && lo == 0x0A && !in_quotes {
-            let offset = (pos + 2) as u64;
-            if offset < file_size as u64 {
-                offsets.push(offset);
-            }
-        } else if hi == 0x00 && lo == 0x0D && !in_quotes {
-            if pos + 3 < file_size && data[pos + 2] == 0x00 && data[pos + 3] == 0x0A {
-                pos += 2;
-                let offset = (pos + 2) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
-                }
-            } else {
-                let offset = (pos + 2) as u64;
-                if offset < file_size as u64 {
-                    offsets.push(offset);
-                }
-            }
-        }
-
-        pos += 2;
-    }
-}
-
-fn read_row_text(
-    mmap: &Mmap,
+fn read_row_text<'a>(
+    mmap: &'a Mmap,
     offsets: &RowOffsets,
     row_index: usize,
     file_size: u64,
     encoding: &str,
-) -> String {
+) -> Cow<'a, str> {
     if row_index >= offsets.len() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     let start = offsets.get(row_index) as usize;
@@ -1231,7 +1268,7 @@ fn read_row_text(
     };
 
     if end <= start {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     let bytes = &mmap[start..end];
@@ -1239,34 +1276,49 @@ fn read_row_text(
     match encoding {
         ENCODING_UTF16_LE => {
             if bytes.len() < 2 {
-                return String::new();
+                return Cow::Borrowed("");
             }
             let units: Vec<u16> = bytes
                 .chunks_exact(2)
                 .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
                 .collect();
-            String::from_utf16_lossy(&units)
+            Cow::Owned(String::from_utf16_lossy(&units))
         }
         ENCODING_UTF16_BE => {
             if bytes.len() < 2 {
-                return String::new();
+                return Cow::Borrowed("");
             }
             let swapped: Vec<u16> = bytes
                 .chunks_exact(2)
                 .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
                 .collect();
-            String::from_utf16_lossy(&swapped)
+            Cow::Owned(String::from_utf16_lossy(&swapped))
         }
-        ENCODING_UTF8 => String::from_utf8_lossy(bytes).into_owned(),
-        _ => codec_for_encoding(encoding)
-            .decode_without_bom_handling(bytes)
-            .0
-            .into_owned(),
+        ENCODING_UTF8 => String::from_utf8_lossy(bytes),
+        _ => {
+            codec_for_encoding(encoding)
+                .decode_without_bom_handling(bytes)
+                .0
+        }
     }
 }
 
 fn parse_csv_line(text: &str, delimiter: char) -> Vec<String> {
-    let mut result = Vec::new();
+    parse_csv_line_with_hint(text, delimiter, 0)
+}
+
+fn parse_csv_line_with_hint(text: &str, delimiter: char, col_hint: usize) -> Vec<String> {
+    // Fast path: unquoted rows (no '"' anywhere in the line).
+    if memchr(b'"', text.as_bytes()).is_none() {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let mut result = Vec::with_capacity(col_hint);
+        for field in trimmed.split(delimiter) {
+            result.push(field.to_string());
+        }
+        return result;
+    }
+
+    let mut result = Vec::with_capacity(col_hint);
     let mut current = String::new();
     let mut in_quotes = false;
     let mut chars = text.chars().peekable();
@@ -1325,6 +1377,21 @@ fn detect_delimiter(text: &str) -> char {
         ','
     } else {
         candidates[best_index]
+    }
+}
+
+fn write_csv_field(writer: &mut impl Write, val: &str, delimiter: char) -> std::io::Result<()> {
+    if val.contains(delimiter) || val.contains('"') || val.contains('\n') || val.contains('\r') {
+        writer.write_all(b"\"")?;
+        for (idx, chunk) in val.split('"').enumerate() {
+            if idx > 0 {
+                writer.write_all(b"\"\"")?;
+            }
+            writer.write_all(chunk.as_bytes())?;
+        }
+        writer.write_all(b"\"")
+    } else {
+        writer.write_all(val.as_bytes())
     }
 }
 
@@ -1706,6 +1773,59 @@ mod tests {
                 ["multi\r\nline", "value"]
             );
         }
+    }
+
+    #[test]
+    fn simd_utf8_index_handles_quoted_newlines_and_escaped_quotes() {
+        let data = b"a,b\r\n\"line1\r\nline2\",\"he said \"\"hi\"\"\nstill quoted\"\nplain,end\r";
+        let offsets = build_index(data, 0, ENCODING_UTF8);
+        assert_eq!(offsets.len(), 3);
+        let row1 = std::str::from_utf8(&data[offsets.get(1) as usize..offsets.get(2) as usize])
+            .expect("row 1 should be UTF-8");
+        assert_eq!(
+            parse_csv_line(row1, ','),
+            vec!["line1\r\nline2", "he said \"hi\"\nstill quoted"]
+        );
+        let row2 =
+            std::str::from_utf8(&data[offsets.get(2) as usize..]).expect("row 2 should be UTF-8");
+        assert_eq!(parse_csv_line(row2, ','), vec!["plain", "end"]);
+    }
+
+    #[test]
+    fn utf8_sample_allows_incomplete_trailing_sequence_when_truncated() {
+        let full = "中文测试".as_bytes();
+        // Cut in the middle of the last 3-byte UTF-8 character
+        let truncated = &full[..full.len() - 1];
+        assert!(is_valid_utf8_sample(truncated, true));
+        assert!(!is_valid_utf8_sample(truncated, false));
+        // Invalid byte in the middle is still rejected even when truncated
+        assert!(!is_valid_utf8_sample(&[0xFF, b'a', b'b'], true));
+    }
+
+    #[test]
+    fn oversized_cache_entry_does_not_evict_existing_rows() {
+        let mut engine = CsvEngine::new();
+        engine.add_to_cache(1, vec!["keep".to_string()]);
+        engine.add_to_cache(2, vec!["x".repeat(CACHE_MAX_BYTES + 1)]);
+        assert!(engine.cache.contains_key(&1));
+        assert!(!engine.cache.contains_key(&2));
+        assert!(engine.cache_bytes <= CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn streaming_export_escapes_quotes_commas_and_newlines() {
+        let mut out = Vec::new();
+        write_csv_field(&mut out, "plain", ',').unwrap();
+        out.push(b',');
+        write_csv_field(&mut out, "a,b", ',').unwrap();
+        out.push(b',');
+        write_csv_field(&mut out, "say \"hi\"", ',').unwrap();
+        out.push(b',');
+        write_csv_field(&mut out, "line1\nline2", ',').unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "plain,\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\""
+        );
     }
 
     fn decode_row_bytes(

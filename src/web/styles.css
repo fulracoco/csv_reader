@@ -133,6 +133,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .search-results-section { flex: 1; display: flex; flex-direction: column; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
 .section-heading h2 { margin: 0; font-size: 13px; color: var(--text); }
+.section-actions { display: flex; align-items: center; gap: 12px; }
 .text-button, .icon-button { padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; }
 .text-button:disabled { color: var(--muted); cursor: not-allowed; }
 .cell-address { min-height: 24px; color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }

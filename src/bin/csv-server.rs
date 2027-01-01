@@ -11,19 +11,20 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
 const MAX_PAGE_ROWS: u32 = 500;
 const MAX_PAGE_COLUMNS: u32 = 80;
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const UPLOAD_BUFFER_BYTES: usize = 256 * 1024;
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -36,6 +37,7 @@ struct AppState {
 
 struct Dataset {
     id: String,
+    disk_path: PathBuf,
     info: OpenResult,
     engine: Mutex<CsvEngine>,
 }
@@ -162,7 +164,7 @@ fn app_router(state: AppState) -> Router {
             "/api/files",
             post(upload_file).layer(DefaultBodyLimit::max(upload_limit)),
         )
-        .route("/api/files/{id}", get(file_metadata))
+        .route("/api/files/{id}", get(file_metadata).delete(delete_file))
         .route("/api/files/{id}/rows", get(get_rows))
         .route(
             "/api/files/{id}/cell/{row}/{col}",
@@ -180,14 +182,22 @@ async fn index_page() -> Html<&'static str> {
 
 async fn app_javascript() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         include_str!("../web/app.js"),
     )
 }
 
 async fn app_styles() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         include_str!("../web/styles.css"),
     )
 }
@@ -213,12 +223,13 @@ async fn upload_file(
     let original_name = field.file_name().unwrap_or("upload.csv").to_string();
     let id = new_id();
     let path = state.data_dir.join(format!("{id}.csv"));
-    let mut output = tokio::fs::File::create(&path).await.map_err(|e| {
+    let output_file = tokio::fs::File::create(&path).await.map_err(|e| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Cannot create upload: {e}"),
         )
     })?;
+    let mut output = BufWriter::with_capacity(UPLOAD_BUFFER_BYTES, output_file);
     let mut field = field;
     let upload_result: Result<(), ApiError> = async {
         let mut uploaded_bytes = 0_u64;
@@ -244,7 +255,13 @@ async fn upload_file(
                 )
             })?;
         }
-        output.sync_all().await.map_err(|e| {
+        output.flush().await.map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Cannot flush upload: {e}"),
+            )
+        })?;
+        output.get_ref().sync_all().await.map_err(|e| {
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Cannot sync upload: {e}"),
@@ -283,6 +300,7 @@ async fn upload_file(
     info.file_path.clear();
     let dataset = Arc::new(Dataset {
         id: id.clone(),
+        disk_path: path,
         info,
         engine: Mutex::new(engine),
     });
@@ -331,6 +349,28 @@ async fn file_metadata(
 ) -> Result<Json<Metadata>, ApiError> {
     let dataset = find_dataset(&state, &id)?;
     Ok(Json(Metadata::from_dataset(dataset.as_ref())))
+}
+
+async fn delete_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let removed = state
+        .datasets
+        .lock()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Dataset lock poisoned".to_string(),
+            )
+        })?
+        .remove(&id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "File not found".to_string()))?;
+    if let Ok(mut engine) = removed.engine.lock() {
+        engine.close();
+    }
+    let _ = fs::remove_file(&removed.disk_path);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_rows(
@@ -488,6 +528,7 @@ async fn export_file(
         ));
     }
     let export_id = new_id();
+    let export_name = sanitized_export_name(&dataset.info.file_name, &id);
     let path = state.data_dir.join(format!("{id}-{export_id}.csv"));
     let output_path = path.clone();
     let export_result = tokio::task::spawn_blocking(move || {
@@ -514,7 +555,6 @@ async fn export_file(
         let _ = fs::remove_file(&path);
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, error));
     }
-    let export_name = format!("{}_export.csv", id);
     state
         .exports
         .lock()
@@ -568,6 +608,24 @@ async fn download_export(
             .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
     Ok(response)
+}
+
+fn sanitized_export_name(original_name: &str, fallback_id: &str) -> String {
+    let stem = Path::new(original_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_id);
+    let cleaned: String = stem
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    let base = if cleaned.is_empty() {
+        fallback_id
+    } else {
+        cleaned.as_str()
+    };
+    format!("{base}_export.csv")
 }
 
 fn new_id() -> String {
@@ -743,6 +801,7 @@ mod tests {
             .expect("export response should contain a download URL");
 
         let download = app
+            .clone()
             .oneshot(
                 Request::get(download_url)
                     .body(Body::empty())
@@ -751,11 +810,51 @@ mod tests {
             .await
             .expect("download request should complete");
         assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(
+            download.headers().get(header::CONTENT_DISPOSITION),
+            Some(&HeaderValue::from_static(
+                "attachment; filename=\"people_export.csv\""
+            ))
+        );
         let download_body = to_bytes(download.into_body(), usize::MAX)
             .await
             .expect("download body should be readable");
         assert!(download_body.starts_with(&[0xEF, 0xBB, 0xBF]));
 
+        let delete = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/files/{id}"))
+                    .body(Body::empty())
+                    .expect("delete request should build"),
+            )
+            .await
+            .expect("delete request should complete");
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+
+        let after_delete = app
+            .oneshot(
+                Request::get(format!("/api/files/{id}"))
+                    .body(Body::empty())
+                    .expect("metadata request should build"),
+            )
+            .await
+            .expect("metadata request should complete");
+        assert_eq!(after_delete.status(), StatusCode::NOT_FOUND);
+
         fs::remove_dir_all(data_dir).expect("test data directory should be removable");
+    }
+
+    #[test]
+    fn sanitized_export_name_strips_unsafe_characters() {
+        assert_eq!(
+            sanitized_export_name("people.csv", "id1"),
+            "people_export.csv"
+        );
+        assert_eq!(
+            sanitized_export_name("../bad\"name?.csv", "id2"),
+            "badname_export.csv"
+        );
+        assert_eq!(sanitized_export_name("中文.csv", "id3"), "id3_export.csv");
     }
 }

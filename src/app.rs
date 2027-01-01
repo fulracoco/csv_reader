@@ -98,52 +98,64 @@ enum WorkerMessage {
 }
 
 #[derive(Default)]
-struct RowSelection {
+struct IndexSelection {
     anchor: Option<u32>,
     range: Option<(u32, u32)>,
     toggled: BTreeSet<u32>,
 }
 
-impl RowSelection {
+impl IndexSelection {
     fn clear(&mut self) {
         self.anchor = None;
         self.range = None;
         self.toggled.clear();
     }
 
-    fn click(&mut self, row: u32, shift: bool, toggle: bool) {
+    fn click(&mut self, index: u32, shift: bool, toggle: bool) {
         if shift {
-            let anchor = self.anchor.unwrap_or(row);
-            self.range = Some((anchor.min(row), anchor.max(row)));
+            let anchor = self.anchor.unwrap_or(index);
+            self.range = Some((anchor.min(index), anchor.max(index)));
             self.toggled.clear();
         } else if toggle {
             if self.range.is_some() {
                 self.range = None;
             }
-            if !self.toggled.insert(row) {
-                self.toggled.remove(&row);
+            if !self.toggled.insert(index) {
+                self.toggled.remove(&index);
             }
-            self.anchor = Some(row);
+            self.anchor = Some(index);
         } else {
-            self.range = Some((row, row));
+            self.range = Some((index, index));
             self.toggled.clear();
-            self.anchor = Some(row);
+            self.anchor = Some(index);
         }
     }
 
-    fn contains(&self, row: u32) -> bool {
+    fn contains(&self, index: u32) -> bool {
         self.range
-            .map(|(start, end)| row >= start && row <= end)
-            .unwrap_or(false)
-            || self.toggled.contains(&row)
+            .is_some_and(|(start, end)| index >= start && index <= end)
+            || self.toggled.contains(&index)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.range.is_none() && self.toggled.is_empty()
+    }
+
+    fn count(&self) -> u32 {
+        self.range
+            .map(|(start, end)| end.saturating_sub(start) + 1)
+            .unwrap_or(self.toggled.len() as u32)
     }
 
     fn bounds(&self, total: u32) -> Option<(u32, u32)> {
+        if total == 0 {
+            return None;
+        }
         let mut bounds = self.range;
-        for row in &self.toggled {
+        for index in &self.toggled {
             bounds = Some(match bounds {
-                Some((start, end)) => (start.min(*row), end.max(*row)),
-                None => (*row, *row),
+                Some((start, end)) => (start.min(*index), end.max(*index)),
+                None => (*index, *index),
             });
         }
         bounds.map(|(start, end)| {
@@ -152,54 +164,6 @@ impl RowSelection {
                 end.min(total.saturating_sub(1)),
             )
         })
-    }
-}
-
-#[derive(Default)]
-struct ColumnSelection {
-    anchor: Option<u32>,
-    range: Option<(u32, u32)>,
-    toggled: BTreeSet<u32>,
-}
-
-impl ColumnSelection {
-    fn clear(&mut self) {
-        self.anchor = None;
-        self.range = None;
-        self.toggled.clear();
-    }
-
-    fn click(&mut self, col: u32, shift: bool, toggle: bool) {
-        if shift {
-            let anchor = self.anchor.unwrap_or(col);
-            self.range = Some((anchor.min(col), anchor.max(col)));
-            self.toggled.clear();
-        } else if toggle {
-            if self.range.is_some() {
-                self.range = None;
-            }
-            if !self.toggled.insert(col) {
-                self.toggled.remove(&col);
-            }
-            self.anchor = Some(col);
-        } else {
-            self.range = Some((col, col));
-            self.toggled.clear();
-            self.anchor = Some(col);
-        }
-    }
-
-    fn contains(&self, col: u32) -> bool {
-        self.range
-            .map(|(start, end)| col >= start && col <= end)
-            .unwrap_or(false)
-            || self.toggled.contains(&col)
-    }
-
-    fn count(&self) -> u32 {
-        self.range
-            .map(|(start, end)| end.saturating_sub(start) + 1)
-            .unwrap_or(self.toggled.len() as u32)
     }
 }
 
@@ -224,10 +188,11 @@ struct CsvApp {
     display_column_offsets: Arc<[f64]>,
     layout_available_width: f32,
     column_layout_dirty: bool,
-    row_selection: RowSelection,
-    col_selection: ColumnSelection,
+    row_selection: IndexSelection,
+    col_selection: IndexSelection,
     selected_cell: Option<(u32, u32)>,
     detail_text: String,
+    detail_original: String,
     editing: bool,
     busy: Option<String>,
     error: Option<String>,
@@ -238,8 +203,10 @@ struct CsvApp {
     search_status: String,
     show_search: bool,
     show_detail: bool,
+    focus_search: bool,
     export: Option<ExportState>,
     jump_to_row: Option<u32>,
+    jump_to_col: Option<u32>,
     last_view: Option<(u32, u32, u32, u32)>,
 }
 
@@ -274,10 +241,11 @@ impl CsvApp {
             display_column_offsets: Arc::from(Vec::<f64>::new()),
             layout_available_width: 0.0,
             column_layout_dirty: true,
-            row_selection: RowSelection::default(),
-            col_selection: ColumnSelection::default(),
+            row_selection: IndexSelection::default(),
+            col_selection: IndexSelection::default(),
             selected_cell: None,
             detail_text: String::new(),
+            detail_original: String::new(),
             editing: false,
             busy: None,
             error: None,
@@ -288,8 +256,10 @@ impl CsvApp {
             search_status: String::new(),
             show_search: false,
             show_detail: false,
+            focus_search: false,
             export: None,
             jump_to_row: None,
+            jump_to_col: None,
             last_view: None,
         };
         if let Some(path) = std::env::args().nth(1) {
@@ -366,8 +336,14 @@ impl CsvApp {
                         self.col_selection.clear();
                         self.selected_cell = None;
                         self.detail_text.clear();
+                        self.detail_original.clear();
+                        self.editing = false;
                         self.busy = None;
                         self.show_detail = false;
+                        self.search_results.clear();
+                        self.search_status.clear();
+                        self.search_column = None;
+                        self.last_view = None;
                     }
                     Err(error) => {
                         self.busy = None;
@@ -399,6 +375,7 @@ impl CsvApp {
                 WorkerMessage::Cell(result) => match result {
                     Ok((row, col, content)) => {
                         if self.selected_cell == Some((row, col)) {
+                            self.detail_original = content.clone();
                             self.detail_text = content;
                             self.show_detail = true;
                         }
@@ -410,7 +387,9 @@ impl CsvApp {
                     match result {
                         Ok((row, col)) => {
                             self.editing = false;
+                            self.detail_original = self.detail_text.clone();
                             self.rows.clear();
+                            self.last_view = None;
                             self.selected_cell = Some((row, col));
                         }
                         Err(error) => self.error = Some(error),
@@ -516,8 +495,7 @@ impl CsvApp {
 
     fn open_export(&mut self) {
         let Some(info) = &self.info else { return };
-        let has_column_selection =
-            self.col_selection.range.is_some() || !self.col_selection.toggled.is_empty();
+        let has_column_selection = !self.col_selection.is_empty();
         self.export = Some(ExportState {
             columns: (0..info.column_count)
                 .map(|col| !has_column_selection || self.col_selection.contains(col))
@@ -641,7 +619,8 @@ impl CsvApp {
         let max_physical_x = (physical_width - viewport_width).max(0.0) as f64;
         let max_logical_y = (logical_height - data_height as f64).max(0.0);
         let max_physical_y = (physical_height - viewport_height).max(0.0) as f64;
-        let jump = self.jump_to_row.take();
+        let jump_row = self.jump_to_row.take();
+        let jump_col = self.jump_to_col.take();
 
         let mut scroll_area = egui::ScrollArea::both()
             .id_salt("csv-grid")
@@ -650,16 +629,27 @@ impl CsvApp {
                 wheel_scroll_scale(max_logical_y, max_physical_y),
             ))
             .auto_shrink([false, false]);
-        if let Some(row) = jump {
-            let target = (HEADER_HEIGHT as f64 + row as f64 * self.row_height as f64
+        if let Some(row) = jump_row {
+            let target_y = (HEADER_HEIGHT as f64 + row as f64 * self.row_height as f64
                 - data_height as f64 * 0.35)
                 .clamp(0.0, max_logical_y);
             let y = if max_logical_y > 0.0 {
-                target / max_logical_y * max_physical_y
+                target_y / max_logical_y * max_physical_y
             } else {
                 0.0
             };
-            scroll_area = scroll_area.scroll_offset(Vec2::new(0.0, y as f32));
+            scroll_area = scroll_area.vertical_scroll_offset(y as f32);
+        }
+        if let Some(col) = jump_col {
+            let col_offset = column_offsets.get(col as usize).copied().unwrap_or(0.0);
+            let target_x = (col_offset - (viewport_width as f64 - ROW_HEADER_WIDTH as f64) * 0.25)
+                .clamp(0.0, max_logical_x);
+            let x = if max_logical_x > 0.0 {
+                target_x / max_logical_x * max_physical_x
+            } else {
+                0.0
+            };
+            scroll_area = scroll_area.horizontal_scroll_offset(x as f32);
         }
         scroll_area.show_viewport(ui, |ui, viewport| {
             let (content_rect, _) =
@@ -801,7 +791,7 @@ impl CsvApp {
     }
 
     fn load_rows(&mut self, start: u32, count: u32, col_start: u32, col_count: u32) -> bool {
-        if count == 0 || col_count == 0 || self.busy.as_deref() == Some("Opening") {
+        if count == 0 || col_count == 0 {
             return false;
         }
         let end = start.saturating_add(count);
@@ -861,17 +851,19 @@ impl CsvApp {
                 self.rows.insert(range_start + offset as u32, row);
             }
         }
+        let center = start.saturating_add(count / 2);
         while self.rows.len() > 256 {
-            let center = start.saturating_add(count / 2);
-            if let Some(key) = self
-                .rows
-                .keys()
-                .max_by_key(|row| row.abs_diff(center))
-                .copied()
-            {
-                self.rows.remove(&key);
-            } else {
-                break;
+            let first = self.rows.first_key_value().map(|(&k, _)| k);
+            let last = self.rows.last_key_value().map(|(&k, _)| k);
+            match (first, last) {
+                (Some(f), Some(l)) => {
+                    if f.abs_diff(center) >= l.abs_diff(center) {
+                        self.rows.remove(&f);
+                    } else {
+                        self.rows.remove(&l);
+                    }
+                }
+                _ => break,
             }
         }
         self.column_layout_dirty |= widths_changed;
@@ -1254,8 +1246,14 @@ impl CsvApp {
                 let search = ui.add(
                     TextEdit::singleline(&mut self.search_query)
                         .desired_width((ui.available_width() * 0.34).clamp(180.0, 360.0))
-                        .hint_text(language.text("Search values…", "搜索内容…")),
+                        .hint_text(
+                            language.text("Search values…  (Ctrl+F)", "搜索内容…  (Ctrl+F)"),
+                        ),
                 );
+                if self.focus_search {
+                    search.request_focus();
+                    self.focus_search = false;
+                }
                 let enter_pressed = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if primary_button(ui, language.text("Find", "查找"), self.accent_color).clicked()
                     || enter_pressed
@@ -1663,6 +1661,7 @@ impl CsvApp {
                             self.save_edit(ctx);
                         }
                         if ui.button(language.text("Cancel", "取消")).clicked() {
+                            self.detail_text = self.detail_original.clone();
                             self.editing = false;
                         }
                     } else if primary_button(ui, language.text("Edit", "编辑"), accent_color)
@@ -1732,18 +1731,25 @@ impl CsvApp {
                                 }
                             }
                             for matched in &result.matches {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{}: {}",
-                                            matched.col_name, matched.cell_text
-                                        ))
-                                        .monospace()
-                                        .color(TEXT_SECONDARY),
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                matched.col_name, matched.cell_text
+                                            ))
+                                            .monospace()
+                                            .color(TEXT_SECONDARY),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&matched.cell_text);
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(&matched.cell_text)
+                                    .clicked()
+                                {
+                                    selected_match = Some((row, matched.col_index));
+                                }
                             }
                             ui.add_space(8.0);
                         }
@@ -1751,6 +1757,7 @@ impl CsvApp {
             });
         if let Some((row, col)) = selected_match {
             self.jump_to_row = Some(row);
+            self.jump_to_col = Some(col);
             self.load_cell(row, col, ctx);
         }
     }
@@ -1831,16 +1838,64 @@ impl eframe::App for CsvApp {
         self.handle_messages(&ctx);
         let language = self.language;
         let accent_color = self.accent_color;
+        let wants_keyboard = ctx.egui_wants_keyboard_input();
         if ctx.input(|i| i.key_pressed(Key::O) && (i.modifiers.command || i.modifiers.ctrl)) {
             self.choose_open(&ctx);
         }
         if ctx.input(|i| i.key_pressed(Key::F) && (i.modifiers.command || i.modifiers.ctrl)) {
             self.show_search = true;
+            self.focus_search = true;
         }
-        if ctx.input(|i| i.key_pressed(Key::C) && (i.modifiers.command || i.modifiers.ctrl))
-            && self.selected_cell.is_some()
+        if ctx.input(|i| i.key_pressed(Key::S) && (i.modifiers.command || i.modifiers.ctrl))
+            && self.editing
         {
-            ctx.copy_text(self.detail_text.clone());
+            self.save_edit(&ctx);
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.editing {
+                self.detail_text = self.detail_original.clone();
+                self.editing = false;
+            } else if self.export.is_some() {
+                self.export = None;
+            }
+        }
+        if !wants_keyboard {
+            if ctx.input(|i| i.key_pressed(Key::C) && (i.modifiers.command || i.modifiers.ctrl))
+                && self.selected_cell.is_some()
+            {
+                ctx.copy_text(self.detail_text.clone());
+            }
+            if let (Some((row, col)), Some(info)) = (self.selected_cell, self.info.clone()) {
+                let mut next = None;
+                if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && row > 0 {
+                    next = Some((row - 1, col));
+                } else if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && row + 1 < info.row_count {
+                    next = Some((row + 1, col));
+                } else if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && col > 0 {
+                    next = Some((row, col - 1));
+                } else if ctx.input(|i| i.key_pressed(Key::ArrowRight))
+                    && col + 1 < info.column_count
+                {
+                    next = Some((row, col + 1));
+                }
+                if let Some((next_row, next_col)) = next {
+                    self.editing = false;
+                    self.jump_to_row = Some(next_row);
+                    self.jump_to_col = Some(next_col);
+                    self.load_cell(next_row, next_col, &ctx);
+                }
+            }
+        }
+        if self.busy.is_none() {
+            let dropped = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .first()
+                    .and_then(|file| file.path.clone())
+            });
+            if let Some(path) = dropped {
+                self.spawn_open(path.to_string_lossy().into_owned(), &ctx);
+            }
         }
         egui::Panel::top("window-title-bar")
             .exact_size(38.0)
@@ -1871,8 +1926,15 @@ impl eframe::App for CsvApp {
                     if let Some(busy) = &self.busy {
                         ui.spinner();
                         ui.label(RichText::new(busy).color(WARNING));
-                    } else if let Some(error) = self.error.take() {
-                        ui.colored_label(DANGER, error);
+                    } else if let Some(error) = self.error.clone() {
+                        ui.colored_label(DANGER, &error);
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(language.text("Dismiss", "关闭"))
+                            .clicked()
+                        {
+                            self.error = None;
+                        }
                     } else if let Some(info) = &self.info {
                         status_badge(ui, language.text("Ready", "就绪"), SUCCESS);
                         ui.label(
@@ -2358,6 +2420,32 @@ mod tests {
         assert_eq!(wheel_scroll_scale(1_000.0, 1_000.0), 1.0);
         assert_eq!(wheel_scroll_scale(320_000_000.0, 12_000_000.0), 0.0375);
         assert_eq!(wheel_scroll_scale(10_000_000_000.0, 12_000_000.0), 0.01);
+    }
+
+    #[test]
+    fn index_selection_supports_single_range_and_toggle() {
+        let mut sel = IndexSelection::default();
+        assert!(sel.is_empty());
+        assert_eq!(sel.count(), 0);
+
+        sel.click(5, false, false);
+        assert!(sel.contains(5));
+        assert_eq!(sel.count(), 1);
+        assert_eq!(sel.bounds(10), Some((5, 5)));
+
+        sel.click(2, true, false);
+        assert!(sel.contains(2) && sel.contains(3) && sel.contains(5));
+        assert_eq!(sel.count(), 4);
+        assert_eq!(sel.bounds(10), Some((2, 5)));
+
+        sel.click(7, false, true);
+        assert!(sel.contains(7));
+        assert!(!sel.contains(3));
+        assert_eq!(sel.count(), 1);
+
+        sel.click(7, false, true);
+        assert!(sel.is_empty());
+        assert_eq!(sel.bounds(10), None);
     }
 
     #[test]

@@ -69,7 +69,10 @@
             <section class="side-section">
               <div class="section-heading">
                 <h2>单元格详情</h2>
-                <button id="editButton" class="text-button" type="button" disabled>编辑</button>
+                <div class="section-actions">
+                  <button id="copyButton" class="text-button" type="button" disabled>复制</button>
+                  <button id="editButton" class="text-button" type="button" disabled>编辑</button>
+                </div>
               </div>
               <div id="cellAddress" class="cell-address">选择一个单元格</div>
               <textarea id="cellValue" aria-label="单元格内容" readonly placeholder="完整内容会显示在这里"></textarea>

@@ -17,6 +17,8 @@ const state = {
   editingOriginal: "",
   renderToken: 0,
   renderScheduled: false,
+  rowFetchController: null,
+  rowCache: null,
   rowScale: 1,
   colScale: 1,
   baseColumnWidths: [],
@@ -52,6 +54,7 @@ const elements = {
   rowsLayer: $("#rowsLayer"),
   cellAddress: $("#cellAddress"),
   cellValue: $("#cellValue"),
+  copyButton: $("#copyButton"),
   editButton: $("#editButton"),
   editActions: $("#editActions"),
   cancelEditButton: $("#cancelEditButton"),
@@ -122,8 +125,13 @@ async function uploadFile(file) {
 }
 
 function openDataset(metadata) {
+  if (state.rowFetchController) {
+    state.rowFetchController.abort();
+    state.rowFetchController = null;
+  }
   state.file = metadata;
   state.selected = null;
+  state.rowCache = null;
   state.renderToken += 1;
   elements.emptyState.hidden = true;
   elements.dataView.hidden = false;
@@ -276,11 +284,48 @@ async function renderViewport() {
   }
 
   const token = ++state.renderToken;
+  const cached = state.rowCache;
+  if (
+    cached
+    && cached.fileId === state.file.id
+    && firstRow >= cached.firstRow
+    && firstRow + rowCount <= cached.firstRow + cached.rows.length
+    && firstCol === cached.firstCol
+    && colCount === cached.colCount
+  ) {
+    const sliceOffset = firstRow - cached.firstRow;
+    const rowsSlice = cached.rows.slice(sliceOffset, sliceOffset + rowCount);
+    renderRows(
+      rowsSlice,
+      firstRow,
+      firstCol,
+      visibleRow,
+      logicalTop % ROW_HEIGHT,
+      horizontal.visibleCol,
+      horizontal.fractionalLeft,
+    );
+    const lastRow = Math.min(state.file.row_count, firstRow + rowsSlice.length);
+    elements.viewStatus.textContent = `显示第 ${(firstRow + 1).toLocaleString()}–${lastRow.toLocaleString()} 行`;
+    return;
+  }
+
+  if (state.rowFetchController) state.rowFetchController.abort();
+  const controller = new AbortController();
+  state.rowFetchController = controller;
+
   try {
     const data = await api(
       `/api/files/${state.file.id}/rows?start=${firstRow}&count=${rowCount}&col_start=${firstCol}&col_count=${colCount}`,
+      { signal: controller.signal },
     );
     if (token !== state.renderToken) return;
+    state.rowCache = {
+      fileId: state.file.id,
+      firstRow,
+      firstCol,
+      colCount,
+      rows: data.rows,
+    };
     const widthsChanged = updateColumnMeasurements(data.rows, firstCol);
     if (widthsChanged) configureCanvas();
     const adjustedLogicalLeft = viewport.scrollLeft * state.colScale;
@@ -299,6 +344,7 @@ async function renderViewport() {
     const lastRow = Math.min(state.file.row_count, firstRow + data.rows.length);
     elements.viewStatus.textContent = `显示第 ${(firstRow + 1).toLocaleString()}–${lastRow.toLocaleString()} 行`;
   } catch (error) {
+    if (error.name === "AbortError") return;
     if (token === state.renderToken) notify(error.message, true);
   }
 }
@@ -354,13 +400,13 @@ function renderRows(rows, firstRow, firstCol, visibleRow, fractionalTop, visible
       const cell = document.createElement("button");
       cell.type = "button";
       cell.className = "table-cell";
+      cell.dataset.row = String(rowIndex);
+      cell.dataset.col = String(colIndex);
       if (state.selected?.row === rowIndex && state.selected?.col === colIndex) cell.classList.add("selected");
       cell.style.left = `${columnPosition(colIndex, visibleCol, fractionalLeft)}px`;
       cell.style.width = `${state.columnWidths[colIndex]}px`;
       cell.textContent = value;
       cell.title = value;
-      cell.addEventListener("click", () => selectCell(rowIndex, colIndex));
-      cell.addEventListener("dblclick", () => selectCell(rowIndex, colIndex, true));
       row.append(cell);
     });
     fragment.append(row);
@@ -368,19 +414,31 @@ function renderRows(rows, firstRow, firstCol, visibleRow, fractionalTop, visible
   elements.rowsLayer.replaceChildren(fragment);
 }
 
+function updateSelectedCellHighlight() {
+  const prev = elements.rowsLayer.querySelector(".table-cell.selected");
+  if (prev) prev.classList.remove("selected");
+  if (!state.selected) return;
+  const next = elements.rowsLayer.querySelector(
+    `.table-cell[data-row="${state.selected.row}"][data-col="${state.selected.col}"]`,
+  );
+  if (next) next.classList.add("selected");
+}
+
 async function selectCell(row, col, editAfterLoad = false) {
   if (!state.file) return;
   state.selected = { row, col };
-  scheduleRender();
+  updateSelectedCellHighlight();
   cancelEdit();
   elements.cellAddress.textContent = `R${row + 1} · C${col + 1} · ${state.file.headers[col] || "未命名列"}`;
   elements.cellValue.value = "正在加载…";
+  elements.copyButton.disabled = true;
   elements.editButton.disabled = true;
   try {
     const result = await api(`/api/files/${state.file.id}/cell/${row}/${col}`);
     if (state.selected?.row !== row || state.selected?.col !== col) return;
     elements.cellValue.value = result.value;
     state.editingOriginal = result.value;
+    elements.copyButton.disabled = false;
     elements.editButton.disabled = false;
     if (editAfterLoad) beginEdit();
   } catch (error) {
@@ -393,8 +451,19 @@ function resetCellDetail() {
   elements.cellAddress.textContent = "选择一个单元格";
   elements.cellValue.value = "";
   elements.cellValue.readOnly = true;
+  elements.copyButton.disabled = true;
   elements.editButton.disabled = true;
   elements.editActions.hidden = true;
+}
+
+async function copySelectedCell() {
+  if (!state.selected || elements.copyButton.disabled) return;
+  try {
+    await navigator.clipboard.writeText(elements.cellValue.value);
+    notify("已复制到剪贴板");
+  } catch {
+    notify("复制失败，请手动复制", true);
+  }
 }
 
 function beginEdit() {
@@ -424,6 +493,7 @@ async function saveEdit() {
       body: JSON.stringify({ value: elements.cellValue.value }),
     });
     state.editingOriginal = elements.cellValue.value;
+    state.rowCache = null;
     cancelEdit();
     scheduleRender();
     notify("单元格已保存");
@@ -480,7 +550,7 @@ function renderSearchResults(results) {
     preview.textContent = match?.cell_text || "";
     button.append(title, preview);
     button.addEventListener("click", () => {
-      jumpToRow(result.row_index);
+      jumpToCell(result.row_index, match?.col_index ?? 0);
       if (match) selectCell(result.row_index, match.col_index);
     });
     fragment.append(button);
@@ -488,10 +558,15 @@ function renderSearchResults(results) {
   elements.searchResults.replaceChildren(fragment);
 }
 
-function jumpToRow(row) {
+function jumpToCell(row, col = 0) {
   if (!state.file) return;
+  configureCanvas();
   const logicalTop = row * ROW_HEIGHT;
   elements.tableViewport.scrollTop = logicalTop / state.rowScale;
+  if (col >= 0 && col < state.file.column_count) {
+    const logicalLeft = Math.max(0, state.columnOffsets[col] - 80);
+    elements.tableViewport.scrollLeft = logicalLeft / state.colScale;
+  }
   scheduleRender();
 }
 
@@ -564,11 +639,43 @@ elements.fileInput.addEventListener("change", () => uploadFile(elements.fileInpu
 }));
 elements.dropZone.addEventListener("drop", (event) => uploadFile(event.dataTransfer.files[0]));
 elements.tableViewport.addEventListener("scroll", scheduleRender, { passive: true });
+elements.rowsLayer.addEventListener("click", (event) => {
+  const cell = event.target.closest(".table-cell");
+  if (!cell) return;
+  selectCell(Number(cell.dataset.row), Number(cell.dataset.col));
+});
+elements.rowsLayer.addEventListener("dblclick", (event) => {
+  const cell = event.target.closest(".table-cell");
+  if (!cell) return;
+  selectCell(Number(cell.dataset.row), Number(cell.dataset.col), true);
+});
+window.addEventListener("dragover", (event) => {
+  if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+});
+window.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.files?.length) return;
+  event.preventDefault();
+  if (event.target.closest("#dropZone")) return;
+  uploadFile(event.dataTransfer.files[0]);
+});
+window.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && state.file) {
+    event.preventDefault();
+    elements.searchInput.focus();
+    elements.searchInput.select();
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !elements.cellValue.readOnly) {
+    event.preventDefault();
+    saveEdit();
+  } else if (event.key === "Escape" && !elements.cellValue.readOnly) {
+    cancelEdit();
+  }
+});
 window.addEventListener("resize", () => {
   state.columnLayoutDirty = true;
   scheduleRender();
 });
 elements.searchForm.addEventListener("submit", search);
+elements.copyButton.addEventListener("click", copySelectedCell);
 elements.editButton.addEventListener("click", beginEdit);
 elements.cancelEditButton.addEventListener("click", cancelEdit);
 elements.saveEditButton.addEventListener("click", saveEdit);
